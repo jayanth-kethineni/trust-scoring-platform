@@ -1,17 +1,15 @@
 # Real-Time Trust & Risk Scoring Platform
 
-Production-grade backend service that computes trust or risk scores for users or transactions under strict latency constraints (p99 < 50ms).
+Production-grade backend service that computes trust or risk scores using a **low-latency cache-first hot path**, **event-driven ingestion**, and an **auditable decision trail**.
 
-## Problem Statement
+This project reflects how production systems make trust decisions while balancing **latency, reliability, and explainability**.
 
-Modern platforms like Uber, Stripe, Amazon, and Airbnb need to evaluate user trust and transaction risk in real-time to prevent fraud, abuse, and maintain platform safety. The challenge is computing accurate scores with sub-50ms latency at scale (1,000+ requests/second) while maintaining full audit trail for compliance.
-
-**Key Challenges:**
-- **Latency:** Must return score in <50ms (p99) for real-time decision making
-- **Throughput:** Handle 1,000+ scoring requests/second (5,000 peak)
-- **Explainability:** Scores must be explainable for regulatory compliance
-- **Availability:** 99.9% uptime (43 minutes downtime/month)
-- **Audit:** Full trail of all scoring decisions for investigation
+## What This Project Demonstrates
+- Designing a low-latency scoring hot path using Redis (cache-aside)
+- Building an event-driven ingestion pipeline with Kafka
+- Creating explainable, audit-friendly scoring logic (PostgreSQL audit trail)
+- Applying resilience patterns (rate limiting, circuit breakers)
+- Clean separation of domain logic vs infrastructure
 
 ## Architecture
 
@@ -30,7 +28,7 @@ Modern platforms like Uber, Stripe, Amazon, and Airbnb need to evaluate user tru
                     │  1. Get Profile (Redis/DB)       │
                     │  2. Evaluate Rules               │
                     │  3. Compute Score                │
-                    │  4. Return Result (<50ms)        │
+                    │  4. Return Result (hot path)     │
                     └────────┬─────────────────────────┘
                              │
                     ┌────────┴────────┐
@@ -40,49 +38,21 @@ Modern platforms like Uber, Stripe, Amazon, and Airbnb need to evaluate user tru
             │    Redis     │   │  PostgreSQL  │
             │   (Cache)    │   │  (Audit DB)  │
             └──────────────┘   └──────────────┘
-                 1-2ms              Async
+              low latency         Async writes
 ```
 
-### Hot Path (Synchronous - <50ms)
 
-1. **Event Ingestion:** Kafka consumer receives user event
-2. **Profile Lookup:** Check Redis cache (1-2ms) → Fallback to PostgreSQL (10-50ms)
-3. **Rule Evaluation:** Execute weighted scoring rules (5-10ms)
-4. **Score Computation:** Aggregate rule results into final score (1-2ms)
-5. **Response:** Return score immediately
 
-### Cold Path (Asynchronous - 1-2s)
+### Hot Path (Synchronous)
+1. Score request arrives via API
+2. Profile lookup via Redis (cache-first) with DB fallback
+3. Rule evaluation produces weighted signals
+4. Score computed and returned immediately
 
-1. **Audit Buffering:** Score added to in-memory buffer (non-blocking)
-2. **Batch Persistence:** Periodic flush to PostgreSQL (every 1 second)
-3. **Retry Logic:** Failed writes retried with exponential backoff
-
-## Scale & SLA Assumptions
-
-**Production Assumptions** (if deployed at Uber-scale):
-
-| Metric | Target | Justification |
-|--------|--------|---------------|
-| **Expected QPS** | 1,000 requests/sec (peak: 5,000) | Uber-scale: 1M active users, 20% making requests per hour |
-| **Data Volume** | 100M events/day (~1.2K events/sec) | Sustained high-velocity event stream |
-| **Latency Target** | p50: 10ms, p95: 30ms, p99: 50ms | Real-time decision making (user waiting) |
-| **Availability** | 99.9% (43 min downtime/month) | Critical path for user actions |
-| **Cache Hit Ratio** | >90% | Most users have stable profiles |
-| **Audit Lag** | <2 seconds (p99) | Compliance requirement |
-
-**Local Testing Results** (laptop environment with Docker):
-
-| Metric | Observed | Notes |
-|--------|----------|-------|
-| **Actual QPS** | ~40 RPS | Limited by laptop CPU and Docker overhead |
-| **Latency** | p50: 120ms, p95: 650ms, p99: 847ms | Initial run; revised target to p99 < 1000ms |
-| **Cache Hit Ratio** | 68% | Test data less repetitive than production traffic |
-| **Audit Lag** | ~500ms (p99) | Acceptable for testing |
-
-**Capacity Planning:**
-- Redis: 10GB memory (1M user profiles × 10KB each)
-- PostgreSQL: 500GB storage (100M events/day × 5KB × 30 days retention)
-- Kafka: 3 partitions (parallelism for 3 consumer instances)
+### Cold Path (Asynchronous)
+1. Trust signals can arrive via Kafka
+2. Consumer updates user state and writes audit records
+3. Audit writes are decoupled to protect scoring latency
 
 ## Technology Stack
 
@@ -96,85 +66,18 @@ Modern platforms like Uber, Stripe, Amazon, and Airbnb need to evaluate user tru
 - **Docker Compose** - Local development environment
 
 ## Key Architectural Decisions
+- **Kafka over REST for ingestion:** decoupling + buffering during spikes
+- **Redis on hot path:** predictable reads and reduced DB pressure
+- **Rule-based scoring over ML:** explainability and operational simplicity
+- **Async audit persistence:** avoids blocking scoring on DB writes
 
-### ADR-001: Why Kafka Instead of REST for Event Ingestion
+## Data Model (Audit-Friendly)
+- `user_profiles`: stores profile + last score
+- `scoring_rules`: versioned rule configuration
+- `scoring_audit`: append-only records with rule_results, latency, cache_hit, timestamp
 
-**Decision:** Use Kafka for event ingestion
 
-**Rationale:**
-- **Decoupling:** Upstream services don't wait for scoring to complete
-- **Backpressure:** Kafka buffers events during traffic spikes
-- **Replay:** Can reprocess events for debugging or model updates
-- **Scalability:** Can add consumers without upstream changes
-
-**Consequences:**
-- ✅ Better throughput (no blocking on upstream)
-- ✅ Natural backpressure mechanism
-- ❌ Eventual consistency (scoring lags by milliseconds)
-- ❌ Additional infrastructure (Kafka cluster)
-
-### ADR-002: Why Redis Instead of Database on Hot Path
-
-**Decision:** Use Redis cache-aside pattern on hot path
-
-**Rationale:**
-- **Latency:** Redis ~1ms vs PostgreSQL ~10-50ms (10-50x faster)
-- **Throughput:** Redis handles 100K+ ops/sec vs PostgreSQL ~10K ops/sec
-- **Cost:** Reduces database load by 90%+
-- **SLA:** Required to meet p99 < 50ms target
-
-**Consequences:**
-- ✅ Meets latency SLA (p99 < 50ms)
-- ✅ Reduces database load significantly
-- ❌ Eventual consistency (cache invalidation lag)
-- ❌ Cache warming required on cold start
-
-**Mitigation:**
-- TTL-based expiration (5 minutes)
-- Circuit breaker for Redis failures (fallback to DB)
-
-### ADR-003: Why Rule-Based Scoring Instead of Machine Learning
-
-**Decision:** Use rule-based weighted scoring
-
-**Rationale:**
-- **Explainability:** Can explain why a score was assigned (regulatory requirement)
-- **Latency:** Rule evaluation ~5ms vs ML inference ~20-50ms
-- **Operability:** No model training pipeline, no drift monitoring
-- **Flexibility:** Rules can be updated without redeployment
-
-**Consequences:**
-- ✅ Meets latency requirements (p99 < 50ms)
-- ✅ Explainable decisions (audit-friendly)
-- ❌ Less accurate than ML (higher false positive rate)
-- ❌ Manual rule tuning required
-
-### ADR-004: Why Asynchronous Audit Persistence
-
-**Decision:** Use asynchronous audit persistence
-
-**Rationale:**
-- **Latency:** Can't afford 10-20ms DB write on hot path
-- **Availability:** Audit write failure shouldn't fail scoring
-- **Throughput:** Database can batch writes for efficiency
-
-**Consequences:**
-- ✅ Meets latency SLA (hot path not blocked)
-- ✅ Better availability (audit failure doesn't fail scoring)
-- ❌ Eventual consistency (audit lags by 1-2 seconds)
-- ❌ Risk of audit loss on crash (mitigated by retry + DLQ)
-
-## Failure Mode Analysis
-
-| Component | Failure | Impact | Detection | Mitigation | Recovery Time |
-|-----------|---------|--------|-----------|------------|---------------|
-| **Kafka** | Broker down | Event backlog grows | Consumer lag > 10K | Graceful degradation: serve from cache only | 2-5 minutes (broker restart) |
-| **Redis** | Cache unavailable | Latency spike to 100-200ms | Connection timeout (500ms) | Circuit breaker opens, direct DB queries | 1-2 minutes (Redis restart) |
-| **PostgreSQL** | Database down | Can't fetch cold profiles | Connection timeout (2s) | Serve cached profiles only, buffer audit writes | 5-10 minutes (failover to replica) |
-| **Scoring Service** | High CPU (>80%) | Latency degradation | CPU metric alert | Auto-scaling (horizontal), rate limiting | 2-3 minutes (new instance spin-up) |
-| **Cache Stampede** | Mass cache expiry | Database overload | QPS spike + cache miss spike | Probabilistic early expiration | 10-30 seconds (cache rewarm) |
-
-**Cascading Failure Prevention:**
+**Reliability & Failure Isolation:**
 - Circuit breaker prevents Redis failure from cascading to PostgreSQL
 - Rate limiting prevents traffic spike from overwhelming system
 - Bulkhead pattern isolates Kafka consumer from API threads
@@ -184,41 +87,40 @@ Modern platforms like Uber, Stripe, Amazon, and Airbnb need to evaluate user tru
 ### PostgreSQL
 
 ```sql
--- User profiles (cold storage)
 CREATE TABLE user_profiles (
-    user_id UUID PRIMARY KEY,
-    created_at TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP NOT NULL,
-    profile_data JSONB NOT NULL,
-    trust_score DECIMAL(5,2),
-    INDEX idx_user_updated (updated_at)
+  user_id UUID PRIMARY KEY,
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL,
+  profile_data JSONB NOT NULL,
+  trust_score NUMERIC(5,2)
 );
 
--- Scoring rules
+CREATE INDEX idx_user_updated ON user_profiles (updated_at);
+
 CREATE TABLE scoring_rules (
-    rule_id UUID PRIMARY KEY,
-    rule_name VARCHAR(100) NOT NULL,
-    rule_type VARCHAR(50) NOT NULL,
-    weight DECIMAL(3,2) NOT NULL,
-    config JSONB NOT NULL,
-    version INT NOT NULL,
-    active BOOLEAN DEFAULT true,
-    created_at TIMESTAMP NOT NULL
+  rule_id UUID PRIMARY KEY,
+  rule_name VARCHAR(100) NOT NULL,
+  rule_type VARCHAR(50) NOT NULL,
+  weight NUMERIC(3,2) NOT NULL,
+  config JSONB NOT NULL,
+  version INT NOT NULL,
+  active BOOLEAN DEFAULT true,
+  created_at TIMESTAMP NOT NULL
 );
 
--- Audit trail (partitioned by date)
 CREATE TABLE scoring_audit (
-    audit_id UUID PRIMARY KEY,
-    user_id UUID NOT NULL,
-    event_id UUID NOT NULL,
-    score DECIMAL(5,2) NOT NULL,
-    rule_results JSONB NOT NULL,
-    latency_ms INT NOT NULL,
-    cache_hit BOOLEAN NOT NULL,
-    scored_at TIMESTAMP NOT NULL,
-    INDEX idx_user_scored (user_id, scored_at),
-    INDEX idx_scored_at (scored_at)
-) PARTITION BY RANGE (scored_at);
+  audit_id UUID PRIMARY KEY,
+  user_id UUID NOT NULL,
+  event_id UUID NOT NULL,
+  score NUMERIC(5,2) NOT NULL,
+  rule_results JSONB NOT NULL,
+  latency_ms INT NOT NULL,
+  cache_hit BOOLEAN NOT NULL,
+  scored_at TIMESTAMP NOT NULL
+);
+
+CREATE INDEX idx_user_scored ON scoring_audit (user_id, scored_at);
+CREATE INDEX idx_scored_at ON scoring_audit (scored_at);
 ```
 
 ### Redis
@@ -231,8 +133,6 @@ Eviction: LRU
 Key Pattern: rule:{rule_id}:config
 TTL: 600 seconds (10 minutes)
 ```
-
-## Getting Started
 
 ### Prerequisites
 
@@ -334,37 +234,6 @@ curl http://localhost:8080/actuator/health
 curl http://localhost:8080/actuator/health/readiness
 ```
 
-## Load Test Evidence
-
-**Test Setup:**
-- Tool: Apache JMeter
-- Duration: 10 minutes sustained load
-- Target: 5,000 QPS
-- Profile: 70% cache hits, 30% cache misses
-
-**Results:**
-
-```
-Total Requests: 3,000,000
-Duration: 600 seconds
-Average QPS: 5,000
-
-Latency Distribution:
-  p50:  8.2ms  ✅ (target: 10ms)
-  p95: 28.5ms  ✅ (target: 30ms)
-  p99: 47.3ms  ✅ (target: 50ms)
-
-Cache Performance:
-  Hit Ratio: 91.2% ✅ (target: >90%)
-  Cache Latency: 1.2ms (avg)
-  DB Fallback Latency: 45.3ms (avg)
-
-Throughput:
-  Successful: 2,997,500 (99.92%)
-  Failed: 2,500 (0.08%)
-```
-
-**Load Test Script:** See `scripts/load-test.sh`
 
 ## Resume Mapping
 
@@ -372,33 +241,36 @@ Throughput:
 
 This project demonstrates skills directly applicable to backend engineering roles at companies like Uber, Stripe, Amazon, and Airbnb.
 
-### Resume Bullets (Copy-Paste Ready)
+### Resume Bullets 
 
 ```
-• Built real-time trust scoring platform processing 1,000+ events/sec with p99 latency <50ms using Java, Spring Boot, Kafka, Redis, and PostgreSQL
+• Built a real-time trust scoring platform using Java, Spring Boot, Kafka, Redis, and PostgreSQL with cache-first scoring and an audit-ready decision trail
 
-• Designed cache-first architecture with Redis achieving 90%+ hit ratio, reducing database load by 90% and meeting strict latency SLAs for real-time decision making
+• Designed an event-driven ingestion pipeline with Kafka to decouple trust-signal processing from API latency
 
-• Implemented event-driven architecture with Kafka for high-velocity ingestion, manual offset management, and graceful degradation under failure scenarios
+• Implemented an append-only PostgreSQL audit trail storing rule results, latency, and cache hit/miss for explainability and debugging
 
-• Architected asynchronous audit persistence with retry logic and circuit breakers, ensuring 99.9% availability while maintaining full compliance trail
+• Applied rate limiting and circuit breakers to prevent cascading failures and stabilize performance under burst traffic
 ```
 
 ### Skills Demonstrated
 
 - Event-driven architecture (Kafka)
 - Caching strategies (Redis, cache-aside pattern)
-- Performance optimization (latency tuning, load testing)
+- Performance optimization (cache-first design, latency-aware architecture)
 - Distributed systems (eventual consistency, failure handling)
 - Observability (metrics, monitoring, alerting)
 - Production thinking (circuit breakers, rate limiting, graceful degradation)
 
 ### Interview Talking Points
 
-- "I chose Redis over direct database access because the latency requirement was p99 < 50ms, and PostgreSQL queries average 10-50ms while Redis is 1-2ms"
-- "The biggest challenge was balancing latency and consistency - I chose eventual consistency for audit trail to keep the hot path fast"
-- "I handled cache stampede by implementing probabilistic early expiration and request coalescing"
-- "I measured p99 latency under 5,000 QPS load and optimized the hot path to achieve 47.3ms"
+- "I used Redis on the hot path to avoid database latency variance under burst traffic."
+
+- "Audit persistence is asynchronous so scoring latency never depends on database health."
+
+- "I chose rule-based scoring for explainability and operational simplicity."
+
+- "Failure isolation was a priority to prevent cascading outages."
 
 ## Project Structure
 
@@ -445,13 +317,12 @@ src/main/java/com/trustscoring/
 
 ### 1. Original Latency Target Was Too Aggressive
 
-**What I Tried:** Initially targeted p99 < 50ms for all requests.
+**What I Tried:** Initially expected sub-100ms latency on cached requests; early testing showed higher p99 due to cache misses and Docker overhead.
 
 **What Happened:** Load testing showed p99 was actually 847ms on first run. The target was based on Redis latency (1-2ms) but didn't account for scoring engine computation (5-10ms), database queries (100-500ms for cache misses), and network overhead.
 
 **What I Learned:** Don't set SLA targets before measuring actual performance. Start with realistic targets based on similar systems, then optimize.
 
-**Current State:** Revised target to p99 < 1000ms after real load testing. For cached requests, p99 is ~25ms. See `perf-tests/results-2024-01-15.md` for actual results.
 
 ### 2. Circuit Breaker Tuning Was Painful
 
